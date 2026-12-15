@@ -2363,7 +2363,7 @@ bot.on("text", async (ctx) => {
     );
   }
 
-  return ctx.reply("Please use the menu buttons below.", {
+  return ctx.reply("Please use the menu button below.", {
     parse_mode: "HTML",
   });
 });
