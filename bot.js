@@ -12,7 +12,6 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
 const BOT_TITLE = process.env.BOT_TITLE || "PAYPAL SENDING DATA";
 const PAYPAL_ACCOUNT_CATEGORY = "PayPal Account";
-const PAYPAL_STOCK_TABLE = "stock_paypal";
 const LOCAL_ACCOUNT_STORE_PATH = path.join(
   __dirname,
   "paypal_accounts_stock.json",
@@ -30,7 +29,40 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_KEY, {
 
 const userStates = new Map();
 const approvalNotifyCooldown = new Map();
-let paypalStockTableAvailable = null;
+
+const telegramHttpsAgent = new https.Agent({
+  keepAlive: true,
+  timeout: 30000,
+});
+
+async function sendDocumentWithRetry(ctx, document, extra = {}, retries = 3) {
+  let lastErr;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await ctx.replyWithDocument(document, {
+        ...extra,
+        agent: telegramHttpsAgent,
+      });
+    } catch (err) {
+      lastErr = err;
+      const msg = String(err?.message || "").toLowerCase();
+      const code = String(err?.code || "").toUpperCase();
+      const isTransient =
+        msg.includes("socket hang up") ||
+        msg.includes("network") ||
+        msg.includes("timeout") ||
+        code === "ECONNRESET" ||
+        code === "ETIMEDOUT" ||
+        code === "EAI_AGAIN";
+
+      if (!isTransient || attempt === retries) {
+        throw err;
+      }
+      await new Promise((r) => setTimeout(r, 1000 * (attempt + 1)));
+    }
+  }
+  throw lastErr;
+}
 
 function readLocalAccountStore() {
   try {
@@ -268,41 +300,7 @@ async function getUnusedMailCount(subCategoryId) {
   return count || 0;
 }
 
-async function getAllUnusedAccounts(categoryName = PAYPAL_ACCOUNT_CATEGORY) {
-  if (paypalStockTableAvailable !== false) {
-    const allRows = [];
-    const pageSize = 1000;
-    let from = 0;
-    let dbFailed = false;
-
-    while (true) {
-      const { data, error } = await supabase
-        .from(PAYPAL_STOCK_TABLE)
-        .select("id, account_data")
-        .eq("category_name", categoryName)
-        .eq("status", "available")
-        .is("claimed_by", null)
-        .order("id", { ascending: true })
-        .range(from, from + pageSize - 1);
-
-      if (error) {
-        dbFailed = true;
-        break;
-      }
-
-      if (!data || data.length === 0) break;
-      allRows.push(...data);
-      if (data.length < pageSize) break;
-      from += pageSize;
-    }
-
-    if (!dbFailed) {
-      paypalStockTableAvailable = true;
-      return allRows;
-    }
-    paypalStockTableAvailable = false;
-  }
-
+function getAllUnusedAccounts() {
   const store = readLocalAccountStore();
   return store.available.map((acc, idx) => ({
     id: idx + 1,
@@ -310,41 +308,12 @@ async function getAllUnusedAccounts(categoryName = PAYPAL_ACCOUNT_CATEGORY) {
   }));
 }
 
-async function getUnusedAccountCount(categoryName = PAYPAL_ACCOUNT_CATEGORY) {
-  if (paypalStockTableAvailable !== false) {
-    const { count, error } = await supabase
-      .from(PAYPAL_STOCK_TABLE)
-      .select("*", { count: "exact", head: true })
-      .eq("category_name", categoryName)
-      .eq("status", "available")
-      .is("claimed_by", null);
-
-    if (!error) {
-      paypalStockTableAvailable = true;
-      return count || 0;
-    }
-    paypalStockTableAvailable = false;
-  }
-
+function getUnusedAccountCount() {
   const store = readLocalAccountStore();
   return store.available.length;
 }
 
-async function getUserClaimedAccountCount(userId) {
-  if (paypalStockTableAvailable !== false) {
-    const { data, error } = await supabase
-      .from(PAYPAL_STOCK_TABLE)
-      .select("id")
-      .eq("claimed_by", userId)
-      .eq("status", "claimed");
-
-    if (!error && Array.isArray(data)) {
-      paypalStockTableAvailable = true;
-      return data.length;
-    }
-    paypalStockTableAvailable = false;
-  }
-
+function getUserClaimedAccountCount(userId) {
   const store = readLocalAccountStore();
   return store.claimed.filter(
     (item) => Number(item.claimed_by) === Number(userId),
@@ -402,37 +371,6 @@ async function saveAccountsToCategory(categoryName, accounts, ctx) {
     );
   }
 
-  if (paypalStockTableAvailable !== false) {
-    const rows = accounts.map((accountData) => ({
-      category_name: categoryName,
-      account_data: accountData,
-      status: "available",
-      claimed_by: null,
-      claimed_date: null,
-      claimed_at: null,
-    }));
-
-    let dbFailed = false;
-    const chunkSize = 1000;
-    for (let i = 0; i < rows.length; i += chunkSize) {
-      const batch = rows.slice(i, i + chunkSize);
-      const { error } = await supabase.from(PAYPAL_STOCK_TABLE).insert(batch);
-      if (error) {
-        dbFailed = true;
-        break;
-      }
-    }
-
-    if (!dbFailed) {
-      paypalStockTableAvailable = true;
-      return ctx.reply(
-        `✅ <b>Account Stock Completed</b>\n• Table: <code>${PAYPAL_STOCK_TABLE}</code>\n• Category: <b>${escapeHtml(categoryName)}</b>\n• Added: <code>${accounts.length}</code> accounts`,
-        { parse_mode: "HTML" },
-      );
-    }
-    paypalStockTableAvailable = false;
-  }
-
   const store = readLocalAccountStore();
   const existingSet = new Set(store.available);
   let addedCount = 0;
@@ -446,7 +384,7 @@ async function saveAccountsToCategory(categoryName, accounts, ctx) {
   writeLocalAccountStore(store);
 
   return ctx.reply(
-    `✅ <b>Account Stock Completed</b>\n• Category: <b>${escapeHtml(categoryName)}</b>\n• Added: <code>${addedCount}</code> accounts`,
+    `✅ <b>Account Stock Completed</b>\n• Category: <b>${escapeHtml(categoryName)}</b>\n• Added: <code>${addedCount}</code> accounts (JSON)`,
     { parse_mode: "HTML" },
   );
 }
@@ -550,7 +488,7 @@ async function notifyAdminAccountClaimed(ctx, categoryName, claimedCount) {
   const from = ctx.from;
   if (!from) return;
 
-  const remainingStock = await getUnusedAccountCount(categoryName);
+  const remainingStock = getUnusedAccountCount();
   const usernameHtml = from.username
     ? `<code>@${escapeHtml(from.username)}</code>`
     : "<code>N/A</code>";
@@ -793,7 +731,7 @@ async function openSubCategoryDetailCard(ctx, subCatId, editInline = false) {
 }
 
 async function openPayPalAccountCard(ctx, editInline = false) {
-  const available = await getUnusedAccountCount(PAYPAL_ACCOUNT_CATEGORY);
+  const available = getUnusedAccountCount();
 
   userStates.set(ctx.from.id, {
     step: "account_options",
@@ -883,7 +821,8 @@ async function claimMailsAndDeliver(ctx, subCategoryId, subCategoryName, qty) {
   const safeSub = subCategoryName.replace(/[^a-zA-Z0-9_-]/g, "_");
   const filename = `${safeSub}_${dhakaDate}_${claimedMails.length}.txt`;
 
-  return ctx.replyWithDocument(
+  return sendDocumentWithRetry(
+    ctx,
     { source: Buffer.from(content, "utf-8"), filename },
     {
       caption: `✅ Delivered <code>${claimedMails.length}</code> emails on <code>${escapeHtml(formatDhakaReadable(dhakaDate))}</code>.`,
@@ -894,7 +833,7 @@ async function claimMailsAndDeliver(ctx, subCategoryId, subCategoryName, qty) {
 
 async function claimAccountsAndDeliver(ctx, categoryName, qty) {
   const userId = ctx.from.id;
-  const currentAvailable = await getUnusedAccountCount(categoryName);
+  const currentAvailable = getUnusedAccountCount();
 
   if (!currentAvailable || currentAvailable <= 0) {
     return ctx.reply("⚠️ Sorry, no unused PayPal accounts remain in stock.", {
@@ -910,70 +849,23 @@ async function claimAccountsAndDeliver(ctx, categoryName, qty) {
   }
 
   const dhakaDate = getDhakaDateISO();
-  let claimedAccounts = [];
+  const store = readLocalAccountStore();
+  const picked = store.available.splice(0, qty);
 
-  if (paypalStockTableAvailable !== false) {
-    const { data, error } = await supabase.rpc("claim_stock_paypal_atomic", {
-      p_user_id: userId,
-      p_category_name: categoryName,
-      p_quantity: qty,
-      p_claimed_date: dhakaDate,
+  for (const acc of picked) {
+    store.claimed.push({
+      account_data: acc,
+      claimed_by: userId,
+      claimed_date: dhakaDate,
+      claimed_at: new Date().toISOString(),
     });
-
-    if (!error && Array.isArray(data) && data.length > 0) {
-      paypalStockTableAvailable = true;
-      claimedAccounts = data;
-    } else if (error) {
-      const { data: rowsToClaim, error: selErr } = await supabase
-        .from(PAYPAL_STOCK_TABLE)
-        .select("id, account_data")
-        .eq("category_name", categoryName)
-        .eq("status", "available")
-        .is("claimed_by", null)
-        .order("id", { ascending: true })
-        .limit(qty);
-
-      if (!selErr && rowsToClaim && rowsToClaim.length > 0) {
-        const ids = rowsToClaim.map((r) => r.id);
-        const { error: updErr } = await supabase
-          .from(PAYPAL_STOCK_TABLE)
-          .update({
-            status: "claimed",
-            claimed_by: userId,
-            claimed_date: dhakaDate,
-            claimed_at: new Date().toISOString(),
-          })
-          .in("id", ids);
-
-        if (!updErr) {
-          paypalStockTableAvailable = true;
-          claimedAccounts = rowsToClaim;
-        } else {
-          paypalStockTableAvailable = false;
-        }
-      } else if (selErr) {
-        paypalStockTableAvailable = false;
-      }
-    }
   }
+  writeLocalAccountStore(store);
 
-  if (claimedAccounts.length === 0) {
-    const store = readLocalAccountStore();
-    const picked = store.available.splice(0, qty);
-    for (const acc of picked) {
-      store.claimed.push({
-        account_data: acc,
-        claimed_by: userId,
-        claimed_date: dhakaDate,
-        claimed_at: new Date().toISOString(),
-      });
-    }
-    writeLocalAccountStore(store);
-    claimedAccounts = picked.map((account_data, idx) => ({
-      id: idx + 1,
-      account_data,
-    }));
-  }
+  const claimedAccounts = picked.map((account_data, idx) => ({
+    id: idx + 1,
+    account_data,
+  }));
 
   if (!claimedAccounts || claimedAccounts.length === 0) {
     return ctx.reply("❌ Failed to process account claim. Please try again.", {
@@ -1003,7 +895,8 @@ async function claimAccountsAndDeliver(ctx, categoryName, qty) {
   const content = claimedAccounts.map((a) => a.account_data).join("\n");
   const filename = `PayPal_Accounts_${dhakaDate}_${claimedAccounts.length}.txt`;
 
-  return ctx.replyWithDocument(
+  return sendDocumentWithRetry(
+    ctx,
     { source: Buffer.from(content, "utf-8"), filename },
     {
       caption: `✅ Delivered <code>${claimedAccounts.length}</code> PayPal accounts on <code>${escapeHtml(formatDhakaReadable(dhakaDate))}</code>.`,
@@ -1415,7 +1308,7 @@ bot.hears("Get Bulk", async (ctx) => {
 
 bot.hears("🔐 Get Account", async (ctx) => {
   try {
-    const available = await getUnusedAccountCount(PAYPAL_ACCOUNT_CATEGORY);
+    const available = getUnusedAccountCount();
 
     return ctx.reply("🗂️ <b>Select Account Category</b>", {
       parse_mode: "HTML",
@@ -1453,7 +1346,7 @@ bot.hears("Get One Account", async (ctx) => {
     );
   }
 
-  const updatedAvailable = await getUnusedAccountCount(PAYPAL_ACCOUNT_CATEGORY);
+  const updatedAvailable = getUnusedAccountCount();
   userStates.set(ctx.from.id, {
     ...state,
     step: "account_options",
@@ -1469,7 +1362,7 @@ bot.hears("Get One Account", async (ctx) => {
 
   await claimAccountsAndDeliver(ctx, PAYPAL_ACCOUNT_CATEGORY, 1);
 
-  const remaining = await getUnusedAccountCount(PAYPAL_ACCOUNT_CATEGORY);
+  const remaining = getUnusedAccountCount();
   userStates.set(ctx.from.id, {
     ...state,
     step: "account_options",
@@ -1488,7 +1381,7 @@ bot.hears("Get Bulk Account", async (ctx) => {
     );
   }
 
-  const available = await getUnusedAccountCount(PAYPAL_ACCOUNT_CATEGORY);
+  const available = getUnusedAccountCount();
   if (available <= 0) {
     return ctx.reply(
       `⚠️ <b>Out of Stock</b>\nNo unused <b>${escapeHtml(PAYPAL_ACCOUNT_CATEGORY)}</b> available right now.`,
@@ -1534,7 +1427,7 @@ bot.hears("👤 Profile", async (ctx) => {
     });
   }
 
-  const totalAccountsTaken = await getUserClaimedAccountCount(userId);
+  const totalAccountsTaken = getUserClaimedAccountCount(userId);
 
   const dateCountMap = new Map();
   for (const row of claimedRows || []) {
@@ -1761,7 +1654,7 @@ bot.hears("➕ Stock Account", async (ctx) => {
   if (!isAdmin(ctx)) return;
 
   try {
-    const currentCount = await getUnusedAccountCount(PAYPAL_ACCOUNT_CATEGORY);
+    const currentCount = getUnusedAccountCount();
     userStates.set(ctx.from.id, {
       step: "adm_awaiting_stock_accounts",
       accountCategory: PAYPAL_ACCOUNT_CATEGORY,
@@ -1771,7 +1664,7 @@ bot.hears("➕ Stock Account", async (ctx) => {
       [
         `🔐 <b>Stock Accounts — ${escapeHtml(PAYPAL_ACCOUNT_CATEGORY)}</b>`,
         `────────────────────`,
-        `• <b>Table:</b> <code>${PAYPAL_STOCK_TABLE}</code>`,
+        `• <b>Storage:</b> <code>paypal_accounts_stock.json</code>`,
         `• <b>Current Available Stock:</b> <code>${currentCount}</code> pcs`,
         `• Send plain text (one account per line: <code>mail pass 2fa</code>)`,
         `• Or upload a <code>.txt</code> or Excel (<code>.xlsx</code>, <code>.xls</code>, <code>.csv</code>) file`,
@@ -1790,16 +1683,7 @@ bot.hears("➕ Stock Account", async (ctx) => {
 bot.hears("🧹 Remove Account", async (ctx) => {
   if (!isAdmin(ctx)) return;
 
-  let unusedAccounts = [];
-  try {
-    unusedAccounts = await getAllUnusedAccounts(PAYPAL_ACCOUNT_CATEGORY);
-  } catch (error) {
-    console.error("Unused account fetch error:", error);
-    return ctx.reply(
-      `❌ Failed to load unused accounts.\n<code>${escapeHtml(error.message || "")}</code>`,
-      { parse_mode: "HTML" },
-    );
-  }
+  const unusedAccounts = getAllUnusedAccounts();
 
   if (!unusedAccounts || unusedAccounts.length === 0) {
     return ctx.reply(
@@ -1833,30 +1717,10 @@ bot.action("rem_acc_confirm", async (ctx) => {
   if (!isAdmin(ctx)) return;
   await ctx.answerCbQuery();
 
-  let removedCount = 0;
-
-  if (paypalStockTableAvailable !== false) {
-    const { error, count } = await supabase
-      .from(PAYPAL_STOCK_TABLE)
-      .delete({ count: "exact" })
-      .eq("category_name", PAYPAL_ACCOUNT_CATEGORY)
-      .eq("status", "available")
-      .is("claimed_by", null);
-
-    if (!error) {
-      paypalStockTableAvailable = true;
-      removedCount = count || 0;
-    } else {
-      paypalStockTableAvailable = false;
-    }
-  }
-
-  if (paypalStockTableAvailable === false) {
-    const store = readLocalAccountStore();
-    removedCount = store.available.length;
-    store.available = [];
-    writeLocalAccountStore(store);
-  }
+  const store = readLocalAccountStore();
+  const removedCount = store.available.length;
+  store.available = [];
+  writeLocalAccountStore(store);
 
   const doneText = `🧹 Removed <code>${removedCount}</code> unused PayPal accounts. Claimed records are untouched.`;
   const msg = ctx.callbackQuery?.message;
@@ -2129,7 +1993,7 @@ bot.action(/^adm_user:(\d+)$/, async (ctx) => {
     .eq("status", "claimed")
     .not("claimed_date", "is", null);
 
-  const totalAcc = await getUserClaimedAccountCount(targetUserId);
+  const totalAcc = getUserClaimedAccountCount(targetUserId);
 
   const dateMap = new Map();
   for (const r of claimedRows || []) {
@@ -2250,7 +2114,7 @@ bot.on("text", async (ctx) => {
 
     await claimAccountsAndDeliver(ctx, PAYPAL_ACCOUNT_CATEGORY, qty);
 
-    const remaining = await getUnusedAccountCount(PAYPAL_ACCOUNT_CATEGORY);
+    const remaining = getUnusedAccountCount();
     userStates.set(ctx.from.id, {
       ...state,
       step: "account_options",
@@ -2363,7 +2227,7 @@ bot.on("text", async (ctx) => {
     );
   }
 
-  return ctx.reply("Please use the menu button below.", {
+  return ctx.reply("Please use the menu buttons below.", {
     parse_mode: "HTML",
   });
 });
